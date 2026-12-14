@@ -211,6 +211,9 @@ def ler_aba(caminho: Path, nome_aba: str, limite_vazias: int) -> tuple[list, lis
     try:
         abas = list(wb.sheetnames)
         alvo = next((a for a in abas if chave(a) == chave(nome_aba)), None)
+        if alvo is None and len(abas) == 1:
+            alvo = abas[0]
+            log.warning("  Aba '%s' não encontrada; usando a única aba do arquivo: '%s'", nome_aba, alvo)
         if alvo is None:
             raise ErroAtualizacao(
                 f"A aba '{nome_aba}' não existe em {caminho.name}. Abas encontradas: {', '.join(abas)}")
@@ -254,6 +257,8 @@ class Mapeador:
         self.motivo_exato = {chave(s): motivo
                              for motivo, lista in ms["motivos_de_perda"].items() for s in lista}
         self.regras_contem = [(chave(r["contem"]), r) for r in ms.get("regras_contem", [])]
+        self.status_vazio = ms.get("status_vazio", "Sem status")
+        self.legenda = {chave(s) for s in ms.get("legenda", [])}
 
         mi = cfg["mapa_de_itens"]
         self.de_para = {chave(k): v for k, v in mi["de_para"].items()}
@@ -302,6 +307,28 @@ class Mapeador:
                 return fam
         return self.familia_padrao
 
+    # "P1000A 300 un R$469,20 / 10L 1.440 un R$14.059,20" → itens do pedido fechado
+    RX_ITEM_PEDIDO = re.compile(
+        r"^(?P<item>.+?)\s+(?P<qtd>\d[\d.,]*)\s*(?:unidades|unid|und|un|um|pcs|p[çc]s)\.?(?![A-Za-z])"
+        r"\s*(?:R\$\s*(?P<valor>\d[\d.,]*))?", re.IGNORECASE)
+
+    def itens_do_pedido(self, texto) -> tuple[list[dict], list[str]]:
+        """Devolve (itens reconhecidos, trechos não reconhecidos)."""
+        itens, ruins = [], []
+        for parte in re.split(r"\s*[/;\n]\s*", str(texto or "")):
+            parte = limpar(parte)
+            if not parte:
+                continue
+            m = self.RX_ITEM_PEDIDO.match(parte)
+            if not m:
+                ruins.append(parte)
+                continue
+            padrao = self.padronizar_item(m.group("item"))
+            itens.append({"item_original": limpar(m.group("item")), "item_padrao": padrao,
+                          "familia": self.familia(padrao), "quantidade": numero(m.group("qtd")),
+                          "valor": numero(m.group("valor")) if m.group("valor") else None})
+        return itens, ruins
+
 
 def indice_colunas(cabecalho: list) -> list[tuple[int, str]]:
     return [(i, limpar(h)) for i, h in enumerate(cabecalho) if limpar(h)]
@@ -329,9 +356,10 @@ def colunas_de_pedidos(colunas, cfg, ano_base, mes_base, avisos):
     saida = []
     for i, h in colunas:
         k = chave(h)
-        if not k.startswith("PEDIDOS"):
+        # aceita "Pedidos <mês>" e "Pedido <mês>" (singular, ex.: 'Pedido Dezembro')
+        if not k.startswith("PEDIDO"):
             continue
-        resto = k[len("PEDIDOS"):]
+        resto = k[len("PEDIDOS"):] if k.startswith("PEDIDOS") else k[len("PEDIDO"):]
         ano = None
         m_ano = re.search(r"(20\d\d)$", resto)
         if m_ano:
@@ -377,8 +405,21 @@ def transformar(bruto: dict, cfg: dict) -> dict:
     datas_s = [para_data(val(l, c_data)) for l in st["linhas"]]
     datas_validas = [d for d in datas_s if d]
     ref = max(datas_validas) if datas_validas else dt.datetime.now()
+    # Ano das colunas "Pedidos <mês>": referência = hoje (pedidos do mês corrente já entram antes de novos leads)
+    ref = max(ref, dt.datetime.now())
     pedidos_cols = colunas_de_pedidos(cols, cfg, ref.year, ref.month, avisos)
     usadas_s |= {i for i, _, _ in pedidos_cols}
+    # Coluna "Itens, Quantidades e Valores" logo depois de cada "Pedidos <mês>"
+    detalhe_de = {}
+    for pos, (i, h) in enumerate(cols):
+        if not any(i == pc for pc, _, _ in pedidos_cols):
+            continue
+        if pos + 1 < len(cols) and chave(cols[pos + 1][1]).startswith("ITENS"):
+            detalhe_de[i] = cols[pos + 1][0]
+        elif i + 1 < len(st["cabecalho"]) and not limpar(st["cabecalho"][i + 1]):
+            # coluna de itens logo ao lado, mas sem cabeçalho (ex.: ao lado de 'Pedido Dezembro')
+            detalhe_de[i] = i + 1
+    usadas_s |= set(detalhe_de.values())
 
     linhas_s = []
     for n, l in enumerate(st["linhas"]):
@@ -393,7 +434,12 @@ def transformar(bruto: dict, cfg: dict) -> dict:
         pedidos = []
         for i, ano_mes, h in pedidos_cols:
             bruto_v = val(l, i)
+            txt_itens = limpar(val(l, detalhe_de.get(i)))
             if bruto_v is None or limpar(bruto_v) == "":
+                if txt_itens:
+                    qualidade.append({"tipo_problema": "Itens de pedido sem valor lançado", "lead_id": None,
+                                      "empresa": empresa, "vendedor": limpar(val(l, c_vend)),
+                                      "detalhe": f"{h}: '{txt_itens}'"})
                 continue
             v = numero(bruto_v)
             if v is None:
@@ -402,7 +448,7 @@ def transformar(bruto: dict, cfg: dict) -> dict:
                                   "detalhe": f"{h}: '{limpar(bruto_v)}'"})
                 continue
             if v != 0:
-                pedidos.append((ano_mes, v))
+                pedidos.append((ano_mes, v, txt_itens))
         linhas_s.append({
             "linha": n + 2, "data": datas_s[n], "vendedor": limpar(val(l, c_vend)),
             "empresa": empresa, "norm": normalizar_empresa(empresa),
@@ -418,7 +464,14 @@ def transformar(bruto: dict, cfg: dict) -> dict:
     p_vend = achar_coluna(colp, "Vendedor", avisos, arq_p)
     p_emp = achar_coluna(colp, "Nome da empresa (Razão Social)", avisos, arq_p, obrigatoria=True)
     p_uf = achar_coluna(colp, "Estado", avisos, arq_p)
-    p_val = achar_coluna(colp, "Valor total", avisos, arq_p)
+    p_val = None
+    nomes_valor = cfg.get("colunas_valor_potencial") or ["Valor total"]
+    for nome in nomes_valor:  # "Cotação valor" na planilha única, "Valor total" na antiga
+        p_val = achar_coluna(colp, nome, [], arq_p)
+        if p_val is not None:
+            break
+    if p_val is None:
+        avisos.append(f"Coluna de valor do potencial não encontrada em {arq_p} (procurei: {', '.join(nomes_valor)}).")
     # Pares item NN + Quantidade, detectados pelo nome (não pela letra da coluna)
     pares = []
     for pos, (i, h) in enumerate(colp):
@@ -492,8 +545,18 @@ def transformar(bruto: dict, cfg: dict) -> dict:
     par_de_s: dict[int, int] = {}
     usados_p: set[int] = set()
     por_chave_s = defaultdict(list)
-    for i, s in enumerate(linhas_s):
-        por_chave_s[(s["norm"], dia(s["data"]))].append(i)
+    unica = bool(bruto.get("unica"))
+    if unica:
+        # Planilha única: status e potencial estão na MESMA linha — junta pelo número da linha
+        j_por_linha = {p["linha"]: j for j, p in enumerate(linhas_p)}
+        for i, s in enumerate(linhas_s):
+            j = j_por_linha.get(s["linha"])
+            if j is not None:
+                par_de_s[i] = j
+                usados_p.add(j)
+    else:
+        for i, s in enumerate(linhas_s):
+            por_chave_s[(s["norm"], dia(s["data"]))].append(i)
     for k, lista_s in por_chave_s.items():
         livres = [j for j in por_chave_p.get(k, []) if j not in usados_p]
         # primeiro casa quem tem o mesmo vendedor, depois pela ordem
@@ -515,9 +578,9 @@ def transformar(bruto: dict, cfg: dict) -> dict:
     cont_s = Counter(s["norm"] for s in linhas_s)
     cont_p = Counter(p["norm"] for p in linhas_p)
     idx_p_por_norm = {p["norm"]: j for j, p in enumerate(linhas_p)}
-    tipo_corresp = {i: "empresa+data" for i in par_de_s}
+    tipo_corresp = {i: ("mesma linha" if unica else "empresa+data") for i in par_de_s}
     for i, s in enumerate(linhas_s):
-        if i in par_de_s:
+        if i in par_de_s or unica:
             continue
         if cont_s[s["norm"]] == 1 and cont_p.get(s["norm"]) == 1:
             j = idx_p_por_norm[s["norm"]]
@@ -544,7 +607,7 @@ def transformar(bruto: dict, cfg: dict) -> dict:
     regioes = {uf: reg for reg, lista in cfg["regioes"].items() for uf in lista}
     nomes_uf = {chave(nome): sig for sig, nome in UFS.items()}
     limite = float(cfg["limite_outlier_reais"])
-    leads, pedidos, itens = [], [], []
+    leads, pedidos, itens, itens_pedidos = [], [], [], []
     status_nao_mapeados, itens_revisar, ufs_nao_mapeadas = Counter(), {}, Counter()
 
     def flag(lead, tipo, detalhe=""):
@@ -557,6 +620,8 @@ def transformar(bruto: dict, cfg: dict) -> dict:
         lead_id = f"L{n:05d}"
         data = base["data"] or (p["data"] if p else None)
         status_orig = s["status"] if s else ""
+        if s and not status_orig:  # célula de status vazia: nome definido no config ("Sem status")
+            status_orig = mp.status_vazio
         status_padrao, grupo, motivo = mp.status(status_orig) if s else ("", None, None)
         if s and grupo is None:
             grupo = "Outros (revisar)"
@@ -579,7 +644,7 @@ def transformar(bruto: dict, cfg: dict) -> dict:
                 uf_nome = UFS[uf_sig]
             else:
                 ufs_nao_mapeadas[p["estado"]] += 1
-        faturado = round(sum(v for _, v in (s["pedidos"] if s else [])), 2)
+        faturado = round(sum(ped[1] for ped in (s["pedidos"] if s else [])), 2)
         potencial = p["potencial"] if p else None
         lead = {
             "lead_id": lead_id,
@@ -608,14 +673,34 @@ def transformar(bruto: dict, cfg: dict) -> dict:
         }
         leads.append(lead)
 
-        for ano_mes, v in (s["pedidos"] if s else []):
+        vendidos = defaultdict(float)  # quantidade já vendida por item (todos os meses)
+        for ano_mes, v, txt_itens in (s["pedidos"] if s else []):
             pedidos.append({"lead_id": lead_id, "ano_mes": ano_mes, "valor_r$": round(v, 2)})
+            if not txt_itens:
+                continue
+            its, ruins = mp.itens_do_pedido(txt_itens)
+            for it in its:
+                itens_pedidos.append({"lead_id": lead_id, "ano_mes": ano_mes, **it})
+                vendidos[it["item_padrao"]] += it["quantidade"] or 0
+            if ruins:
+                flag(lead, "Itens do pedido não reconhecidos", f"{ano_mes}: {'; '.join(ruins)}")
+            valores = [it["valor"] for it in its]
+            if its and all(x is not None for x in valores) and abs(sum(valores) - v) > 1:
+                flag(lead, "Soma dos itens diferente do valor do pedido",
+                     f"{ano_mes}: itens R$ {sum(valores):.2f} × pedido R$ {v:.2f}")
+        restante = dict(vendidos)
         familias = []
         for it in (p["itens"] if p else []):
             if "erro" in it:
                 flag(lead, it["erro"], it["detalhe"])
                 continue
-            itens.append({"lead_id": lead_id, **it})
+            # Potencial de embalagens descontado do que o lead já comprou do mesmo item
+            q = it["quantidade"]
+            vend = min(q, restante.get(it["item_padrao"], 0)) if q is not None else 0
+            if vend:
+                restante[it["item_padrao"]] -= vend
+            itens.append({"lead_id": lead_id, **it, "quantidade_vendida": vend,
+                          "quantidade_saldo": (q - vend) if q is not None else None})
             if it["familia"] not in familias:
                 familias.append(it["familia"])
             k = chave(it["item_original"])
@@ -632,6 +717,8 @@ def transformar(bruto: dict, cfg: dict) -> dict:
             flag(lead, "Data ausente ou inválida")
         if grupo == "Outros (revisar)":
             flag(lead, "Status não mapeado", status_orig or "(vazio)")
+        elif s and mp.legenda and chave(status_padrao) not in mp.legenda and status_orig != mp.status_vazio:
+            flag(lead, "Status fora da legenda da planilha", status_padrao)
         if grupo == "Fechado" and faturado == 0:
             flag(lead, "Pedido fechado sem valor de pedido lançado")
         if faturado > 0 and grupo != "Fechado":
@@ -663,7 +750,10 @@ def transformar(bruto: dict, cfg: dict) -> dict:
             flag(l, "Linha duplicada (mesma empresa, data e vendedor)")
 
     # Vendedores inativos ou sem aba própria
-    abas = [a for a in bruto["status_vendas"].get("abas", []) if chave(a) != chave(cfg["abas"]["status_vendas"])]
+    aba_principal = chave(cfg["abas"].get("status_vendas") or cfg["abas"].get("planilha_unica") or "")
+    abas = [a for a in bruto["status_vendas"].get("abas", []) if chave(a) != aba_principal]
+    if len(abas) <= 1 and unica:
+        abas = []  # planilha única sem abas por vendedor: não há como checar inativo/sem aba
     palavra_inativo = chave(cfg["vendedores"]["palavra_inativo"])
     base_abas = {nome_vendedor_base(a, sufixos): a for a in abas}
     inativos = {nome_vendedor_base(a, sufixos) for a in abas if palavra_inativo in chave(a)}
@@ -677,14 +767,16 @@ def transformar(bruto: dict, cfg: dict) -> dict:
             situacao = "inativo"
             qualidade.append({"tipo_problema": "Vendedor marcado como inativo", "lead_id": None,
                               "empresa": "", "vendedor": v, "detalhe": f"Aba '{aba}' · {qtd} lead(s)"})
-        elif aba is None:
+        elif aba is None and abas:
             situacao = "sem aba"
             qualidade.append({"tipo_problema": "Vendedor sem aba própria", "lead_id": None,
                               "empresa": "", "vendedor": v, "detalhe": f"{qtd} lead(s) na aba Geral"})
         vendedores_info.append({"vendedor": v, "aba": aba, "situacao": situacao, "leads": qtd})
 
     datas = [l["data_entrada"] for l in leads if l["data_entrada"]]
-    mes_parcial = max(datas)[:7] if datas else None
+    # Mês parcial = o mês mais recente com lead OU com pedido lançado (ex.: pedidos de novembro já lançados)
+    meses_ref = ([max(datas)[:7]] if datas else []) + [p["ano_mes"] for p in pedidos]
+    mes_parcial = max(meses_ref) if meses_ref else None
     resumo = {
         "linhas_status": len(st["linhas"]), "linhas_potencial": len(pt["linhas"]),
         "validas_status": len(linhas_s), "validas_potencial": len(linhas_p),
@@ -698,6 +790,7 @@ def transformar(bruto: dict, cfg: dict) -> dict:
         "leads": leads,
         "pedidos_mensais": pedidos,
         "itens": itens,
+        "itens_pedidos": itens_pedidos,
         "qualidade": qualidade,
         "nao_mapeados": {
             "status": [{"valor": k, "contagem": v} for k, v in status_nao_mapeados.most_common()],
@@ -706,8 +799,9 @@ def transformar(bruto: dict, cfg: dict) -> dict:
         },
         "vendedores": vendedores_info,
         "meta": {
-            "total_linhas_lidas": len(st["linhas"]) + len(pt["linhas"]),
-            "total_linhas_validas": len(linhas_s) + len(linhas_p),
+            "total_linhas_lidas": len(st["linhas"]) if unica else len(st["linhas"]) + len(pt["linhas"]),
+            "total_linhas_validas": len(linhas_s) if unica else len(linhas_s) + len(linhas_p),
+            "planilha_unica": unica,
             "mes_parcial": mes_parcial,
             "data_min": min(datas) if datas else None,
             "data_max": max(datas) if datas else None,
@@ -790,7 +884,8 @@ def css_fontes() -> str:
 
 def config_para_painel(cfg: dict) -> dict:
     chaves = ["versao_painel", "titulo_painel", "limite_outlier_reais", "cores_da_marca", "meses",
-              "mapa_de_status", "mapa_de_itens", "vendedores", "regioes", "padroes_de_nome", "abas"]
+              "mapa_de_status", "mapa_de_itens", "vendedores", "regioes", "padroes_de_nome", "abas",
+              "colunas_valor_potencial"]
     saida = {k: cfg[k] for k in chaves if k in cfg}
     saida["ufs"] = UFS
     return saida
@@ -883,6 +978,11 @@ def executar(args) -> int:
                            "caminho": str(caminho.relative_to(raiz)),
                            "modificado_em": iso(mod)})
 
+    if "planilha_unica" in bruto:
+        # Uma planilha com tudo: a mesma aba alimenta a parte de status e a de potencial
+        unica = bruto.pop("planilha_unica")
+        bruto = {"status_vendas": unica, "potencial_leads": unica, "unica": True}
+
     if args.dump_bruto:
         Path(args.dump_bruto).write_text(json.dumps(bruto, ensure_ascii=False), encoding="utf-8")
         log.info("Dados brutos gravados em %s", args.dump_bruto)
@@ -898,8 +998,11 @@ def executar(args) -> int:
 
     m, r = dados["meta"], dados["meta"]["resumo"]
     log.info("Linhas lidas: %d · válidas: %d · leads no painel: %d", m["total_linhas_lidas"], m["total_linhas_validas"], len(dados["leads"]))
-    log.info("Junção: %d por empresa+data, %d só por empresa, %d só no status, %d só no potencial",
-             r["casados_empresa_data"], r["casados_so_empresa"], r["so_status"], r["so_potencial"])
+    if m.get("planilha_unica"):
+        log.info("Planilha única: 1 lead por linha (%d leads)", len(dados["leads"]))
+    else:
+        log.info("Junção: %d por empresa+data, %d só por empresa, %d só no status, %d só no potencial",
+                 r["casados_empresa_data"], r["casados_so_empresa"], r["so_status"], r["so_potencial"])
     log.info("Meses de pedidos: %s · mês parcial: %s", ", ".join(m["meses_pedidos"]), m["mes_parcial"])
     for a in m["avisos"]:
         log.warning("AVISO: %s", a)
